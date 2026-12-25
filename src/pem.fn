@@ -1,0 +1,236 @@
+package pem
+
+import basex
+import octets
+import std.text
+import vec
+
+// Bytes in a text, between a line that begins them and one that ends them.
+struct Block {
+    // Holds what the bytes are, such as `CERTIFICATE` or `PRIVATE KEY`.
+    Label String
+    // Holds the bytes.
+    Data octets.Octets
+    headers String
+
+    // Returns the same block again.
+    fn Copy(self) Block {
+        Block {
+            Label = text.Copy(self.Label)
+            Data = self.Data.Copy()
+            headers = text.Copy(self.headers)
+        }
+    }
+
+    // Returns the value of a header, which only old files have: `DEK-Info`
+    // tells how a private key is encrypted.
+    fn Header(self, name String) Option<String> {
+        const lines = linesOf(self.headers)
+        const start = text.Copy(name) + ":"
+        var out Option<String> = .None
+        lines.Each(fn(at usize, line String) void capture(start, &out) {
+            if !text.StartsWith(line, start) return
+            out = .Some(trimmed(slice(
+                        line,
+                        text.ByteLen(start),
+                        text.ByteLen(line)
+                    )))
+        })
+        out
+    }
+
+    // Writes the block, with 64 signs in each line. Headers are left out.
+    fn Text(self) String {
+        Encode(self.Label, self.Data)
+    }
+}
+
+// Writes bytes under a label, with 64 signs in each line.
+fn Encode(label String, data octets.Octets) String {
+    const signs = basex.Encode(data, .Base64)
+    var out = vec.NewText()
+    out.Add("-----BEGIN " + label + "-----\n")
+    var at u64 = 0
+    const size = text.ByteLen(signs)
+    while at < size {
+        var end = at + 64
+        if end > size {
+            end = size
+        }
+        out.Add(slice(signs, at, end) + "\n")
+        at = end
+    }
+    out.Add("-----END " + label + "-----\n")
+    out.Take()
+}
+
+fn slice(value String, start u64, end u64) String {
+    const part = text.Slice(value, start, end) else {
+        return ""
+    }
+    part
+}
+
+fn trimmed(value String) String {
+    const data = octets.FromText(value)
+    var start usize = 0
+    var end = data.Len()
+    while start < end && isBlank(data.At(start)) {
+        start += 1
+    }
+    while end > start && isBlank(data.At(end - 1)) {
+        end -= 1
+    }
+    slice(value, u64.From(start), u64.From(end))
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13)
+}
+
+fn linesOf(value String) vec.Vec<String> {
+    const data = octets.FromText(value)
+    var out = vec.New<String>()
+    var start usize = 0
+    while start < data.Len() {
+        var end = data.Len()
+        match data.Find(10, start) {
+            Some(at): {
+                end = at
+            }
+            None: {}
+        }
+        out.Push(trimmed(slice(value, u64.From(start), u64.From(end))))
+        start = end + 1
+    }
+    out
+}
+
+// Returns the label of a line that begins or ends a block.
+fn labelOf(line String, kind String) Option<String> {
+    const start = "-----" + kind + " "
+    if !text.StartsWith(line, start) || !text.EndsWith(line, "-----") {
+        return .None
+    }
+    const from = text.ByteLen(start)
+    const size = text.ByteLen(line)
+    if size < from + 5 return .None
+    .Some(slice(line, from, size - 5))
+}
+
+struct reader {
+    blocks vec.Vec<Block>
+    label Option<String>
+    signs vec.Text
+    headers vec.Text
+    // Tells that a header goes on in the next line.
+    goesOn bool
+    wrong String
+
+    fn line(&self, line String) void {
+        if self.wrong != "" return
+        if self.label.IsNone() {
+            self.label = labelOf(line, "BEGIN")
+            return
+        }
+        const end = labelOf(line, "END")
+        if end.IsSome() {
+            self.finish(end)
+            return
+        }
+        if text.StartsWith(line, "-----") {
+            self.wrong = "a block does not end"
+            return
+        }
+        if self.goesOn || text.Contains(line, ":") {
+            self.goesOn = text.EndsWith(line, ",") || text.EndsWith(line, "\\")
+            self.headers.Add(line + "\n")
+            return
+        }
+        self.signs.Add(line)
+    }
+
+    fn finish(&self, end Option<String>) void {
+        const label = nameIn(self.label)
+        if nameIn(end) != label {
+            self.wrong = "the block " + label + " ends as " + nameIn(end)
+            return
+        }
+        const signs = withoutBlanks(self.signs.Take())
+        const headers = self.headers.Take()
+        self.label = .None
+        const isWhole = text.ByteLen(signs) % 4 == 0
+        const data = basex.Decode(signs if isWhole else "?", .Base64) else {
+            self.wrong = "the block " + label + " is not base64"
+            return
+        }
+        self.blocks.Push(Block {
+            Label = label
+            Data = data
+            headers = headers
+        })
+    }
+}
+
+fn nameIn(label Option<String>) String {
+    match label {
+        Some(name): text.Copy(name)
+        None: ""
+    }
+}
+
+fn withoutBlanks(value String) String {
+    const data = octets.FromText(value)
+    var out = octets.New()
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if !isBlank(code) {
+            out.Push(code)
+        }
+        at += 1
+    }
+    const signs = out.Text() else {
+        return "?"
+    }
+    signs
+}
+
+// Reads every block of a text in its order. What stands between them is left
+// out.
+fn Parse(source String) Result<vec.Vec<Block>, String> {
+    var reader = reader {
+        blocks = vec.New<Block>()
+        label = .None
+        signs = vec.NewText()
+        headers = vec.NewText()
+        goesOn = false
+        wrong = ""
+    }
+    linesOf(source).Each(fn(at usize, line String) void capture(&reader) {
+        reader.line(line)
+    })
+    if reader.wrong != "" return .Err(text.Copy(reader.wrong))
+    if reader.label.IsSome() {
+        return .Err("the block " + nameIn(reader.label) + " does not end")
+    }
+    const blocks = replace reader.blocks with vec.New<Block>()
+    .Ok(blocks)
+}
+
+// Returns the bytes of the first block with a label.
+fn Find(source String, label String) Result<octets.Octets, String> {
+    const blocks = Parse(source) else reason {
+        return .Err(reason)
+    }
+    var out Option<octets.Octets> = .None
+    blocks.Each(fn(at usize, block Block) void capture(label, &out) {
+        if out.IsNone() && text.Equal(block.Label, label) {
+            out = .Some(block.Data.Copy())
+        }
+    })
+    const found = out else {
+        return .Err("there is no block " + text.Copy(label))
+    }
+    .Ok(found)
+}

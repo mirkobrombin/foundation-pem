@@ -1,0 +1,89 @@
+package pem
+
+import octets
+import std.fs
+import std.text
+import vec
+
+fn file(name String) octets.Octets {
+    const data = fs.ReadBytesSync("testdata/" + name, 65536) else {
+        panic("cannot read " + name)
+    }
+    octets.FromBytes(data)
+}
+
+fn textIn(name String) String {
+    const out = file(name).Text() else {
+        panic(name + " is not a text")
+    }
+    out
+}
+
+fn read(source String) vec.Vec<Block> {
+    const out = Parse(source) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn blockAt(blocks vec.Vec<Block>, at usize) Block {
+    const out = blocks.At(at, fn(block Block) Block {
+        block.Copy()
+    }) else {
+        panic("no such block")
+    }
+    out
+}
+
+test "files of OpenSSL are read and written" {
+    const key = blockAt(read(textIn("key.pem")), 0)
+    expect(key.Label == "PRIVATE KEY" && key.Data.Equal(file("key.der")))
+    expect(key.Text() == textIn("key.pem"))
+    const public = blockAt(read(textIn("public.pem")), 0)
+    expect(public.Data.Equal(file("public.der")))
+    expect(public.Text() == textIn("public.pem"))
+}
+
+test "texts around blocks do not matter" {
+    const chain = read(textIn("chain.pem"))
+    expect(chain.Len() == 2)
+    expect(blockAt(chain, 0).Label == "CERTIFICATE")
+    expect(blockAt(chain, 1).Data.Equal(file("public.der")))
+    const found = Find(textIn("chain.pem"), "PUBLIC KEY") else reason {
+        panic(reason)
+    }
+    expect(found.Equal(file("public.der")))
+    match Find(textIn("chain.pem"), "PRIVATE KEY") {
+        Ok(data): panic("found what is not there")
+        Err(reason): expect(reason == "there is no block PRIVATE KEY")
+    }
+    expect(read("").IsEmpty() && read("hello\n").IsEmpty())
+}
+
+test "old headers are kept" {
+    const old = blockAt(read(textIn("old.pem")), 0)
+    const info = old.Header("DEK-Info") else {
+        panic("no header")
+    }
+    expect(text.StartsWith(info, "AES-128-CBC,"))
+    expect(old.Header("X").IsNone() && old.Data.Len() % 16 == 0)
+}
+
+test "wrong blocks are refused" {
+    const start = "-----BEGIN A-----\n"
+    const wrong = [
+        text.Copy(start), start + "AAAA\n", start + "AAAA\n-----END B-----\n",
+        start + "A?==\n-----END A-----", start + "AAA\n-----END A-----",
+        start + start + "-----END A-----"
+    ]
+    for source in wrong {
+        match Parse(source) {
+            Ok(blocks): panic("took " + source)
+            Err(reason): expect(reason != "")
+        }
+    }
+    const loose = read(start + " AA\t\r\n\r\nAA \r\n-----END A-----")
+    expect(blockAt(loose, 0).Data.Hex() == "000000")
+    expect(read(start + "-----END A-----").Len() == 1)
+    expect(Encode("A", octets.New()) == start + "-----END A-----\n")
+}
